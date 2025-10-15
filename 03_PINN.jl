@@ -1,109 +1,114 @@
-using Flux, Optimisers, Zygote, Random
+using NeuralPDE
+using ModelingToolkit
+using Lux
+using Optimization, OptimizationOptimisers, OptimizationOptimJL
+using Random
+using DomainSets: Interval
+using DelimitedFiles   # 추가: CSV 저장용(표준 라이브러리)
 
-# 물성 상수
-const ρ = 2300.0
-const cp = 880.0
-const k  = 1.7
+# 파라미터 설정
+const ρ  = 1458.0
+const cp = 830.0
+const k  = 1.0
+const R_out  = 0.0425
+const R_in = 0.004765
+const tmax = 5114.0
+const T0 =  446.0+273.15
+const q  = 5300.0
+@parameters r t
+# 독립변수와 미지수 선언
+@variables T(..)
+# 의존 미지수 선언
 
-# 스칼라 예측 및 도함수 (Zygote 사용)
-T(nn, r, t) = first(nn([r, t]))
-dT_dr(nn, r, t)   = Zygote.gradient(rr -> T(nn, rr, t), r)[1]
-dT_dt(nn, r, t)   = Zygote.gradient(tt -> T(nn, r, tt), t)[1]
-d2T_dr2(nn, r, t) = Zygote.gradient(rr -> dT_dr(nn, rr, t), r)[1]
+Dt  = Differential(t)
+# 시간에 대한 미분 연산자
+Dr  = Differential(r)
+# 반경 방향 미분 연산자
+Drr = Differential(r)^2
+# 반경 방향 2계 미분 연산자
 
-# 축대칭 라플라시안(원점 특이성 회피)
-lap_axisymmetric(nn, r, t; rth=5e-4) =
-    (r <= rth) ? d2T_dr2(nn, r, t) : (d2T_dr2(nn, r, t) + dT_dr(nn, r, t)/r)
+# r를 곱해 특이성(1/r) 제거한 형태: ρcp r T_t = k(r T_rr + T_r)
 
-# 샘플링
-function sample_pde(N, R, tmax, epsr)
-    xs, ys = rand(N), rand(N)
-    rs = @. epsr + (R - epsr)*(xs^2)        # r~0에 더 촘촘
-    ts = @. 1e-6 + (tmax - 1e-6)*(ys^2)     # t>0
-    return collect(zip(rs, ts))
-end
-sample_center(N, tmax; epsr=1e-6) = [(epsr, rand()*tmax) for _ in 1:N]  # dT/dr=0
-sample_outer(N, R, tmax)         = [(R,    rand()*tmax) for _ in 1:N]   # -k dT/dr = q
-sample_ic(N, R)                  = [(rand()*R, 0.0)     for _ in 1:N]   # T(r,0)=T0
+eq = ρ*cp*r*Dt(T(r,t)) ~ k*(r*Drr(T(r,t)) + Dr(T(r,t)))
+# 이퀘이션 객체 생성 ~은 심볼릭 등호 역할
 
-# 손실들
-function physics_loss(nn, pts)
-    s = 0.0
-    @inbounds for (r,t) in pts
-        Tt  = dT_dt(nn, r, t)
-        lap = lap_axisymmetric(nn, r, t)
-        res = ρ*cp*Tt - k*lap
-        s  += res^2
+# 경계/초기 조건
+bcs = [
+    T(r, 0) ~ T0,                 # 초기조건
+    Dr(T(R_in, t)) ~ 0.0,         # 내벽 단열
+    -k*Dr(T(R_out, t)) ~ q   # 외벽 플럭스(선열량 q[W/m] 사용 시)
+    # 표면열유속 q″[W/m²] 를 직접 쓴다면 ↓ 를 쓰세요
+    # -k*Dr(T(R_out, t)) ~ q
+]
+
+# 정의역
+domains = [
+    r ∈ Interval(R_in, R_out),
+    t ∈ Interval(0.0, tmax)
+]
+
+# PDE 시스템
+pde_system = PDESystem([eq], bcs, domains, [r, t], [T]; name=:cyl_1d)
+
+# PINN 모델(Lux) - 입력 정규화 레이어 추가
+const μr = (R_in + R_out)/2
+const σr = (R_out - R_in)/2
+const μt = tmax/2
+const σt = tmax/2
+@assert σr > 0 && σt > 0
+
+# 입력 정규화 함수: [r,t] → [(r-μr)/σr, (t-μt)/σt]
+norm_rt(x) = (x .- [μr, μt]) ./ [σr, σt]
+
+nn = Lux.Chain(
+    norm_rt,                     # 입력 스케일 정규화
+    Lux.Dense(2, 64, tanh),
+    Lux.Dense(64, 64, tanh),
+    Lux.Dense(64, 64, tanh),
+    Lux.Dense(64, 1)
+)
+
+# 학습 전략: 격자 샘플링
+strategy = NeuralPDE.GridTraining([50,50])
+
+discretization = PhysicsInformedNN(nn, strategy)
+
+# 최적화 문제 생성
+prob = NeuralPDE.discretize(pde_system, discretization)
+
+# 학습(ADAM → BFGS 파인튜닝)
+res1 = Optimization.solve(prob, Optimisers.Adam(3e-4); maxiters=3000)
+prob2 = remake(prob; u0 = res1.u)
+res2 = Optimization.solve(prob2, Optim.BFGS(); maxiters=2000)
+
+# 예측 함수
+φ = discretization.phi
+predict_T(rval, tval) = first(φ([rval, tval], res2.u))
+
+# 특정 반경에서 시간 시계열 샘플링 함수 (파일명 라벨 추가)
+function sample_time_series_at_radius(Rpos; n=10_000, label::Union{Nothing,String}=nothing)
+    @assert R_in <= Rpos <= R_out "Rpos must be in [R_in, R_out]"
+    tgrid = range(0.0, tmax; length=n)
+    Tseries = map(t -> predict_T(Rpos, t), tgrid)
+
+    # 라벨 없으면 반경값으로 자동 라벨 생성 ('.' → 'p')
+    default_lbl = "R" * replace(string(round(Rpos; digits=6)), "." => "p")
+    fname_lbl = isnothing(label) ? default_lbl : label
+    csv_path = joinpath(@__DIR__, "T_at_$(fname_lbl).csv")
+
+    # CSV 저장
+    open(csv_path, "w") do io
+        write(io, "t,T\n")
+        writedlm(io, hcat(collect(tgrid), Tseries), ',')
     end
-    return s/length(pts)
+    return tgrid, Tseries, csv_path
 end
 
-function center_loss(nn, pts)  # 축대칭: dT/dr = 0
-    s = 0.0
-    @inbounds for (r,t) in pts
-        s += dT_dr(nn, r, t)^2
-    end
-    return s/length(pts)
-end
-
-function outer_flux_loss(nn, pts, q)  # -k dT/dr = q
-    s = 0.0
-    @inbounds for (r,t) in pts
-        res = -k*dT_dr(nn, r, t) - q
-        s += res^2
-    end
-    return s/length(pts)
-end
-
-function ic_loss(nn, pts, T0)
-    s = 0.0
-    @inbounds for (r,t) in pts
-        s += (T(nn, r, t) - T0)^2
-    end
-    return s/length(pts)
-end
-
-# 메인
-function run_full_PINN(;EPOCHS=2000, LR=3e-4, WIDTH=64, DEPTH=4,
-                        R=0.05, T0=300.0, q=2.0e4, tmax=100.0, EPSR=1e-6,
-                        Npde=4096, Nbc=512, Nic=1024,
-                        w_pde=1.0, w_center=1.0, w_outer=1.0, w_ic=1.0)
-
+# 스크립트로 실행 시 동작
+if abspath(PROGRAM_FILE) == @__FILE__
     Random.seed!(123)
-
-    mknet(;width=WIDTH,depth=DEPTH) = Chain(
-        Dense(2, width, tanh),
-        [Dense(width, width, tanh) for _ in 1:(depth-1)]...,
-        Dense(width, 1)
-    )
-    nn = mknet()
-
-    # 샘플 포인트
-    pde_pts = sample_pde(Npde, R, tmax, EPSR)
-    cen_pts = sample_center(Nbc, tmax; epsr=EPSR)
-    out_pts = sample_outer(Nbc, R, tmax)
-    ic_pts  = sample_ic(Nic, R)
-
-    total_loss(nn) = w_pde*physics_loss(nn, pde_pts) +
-                     w_center*center_loss(nn, cen_pts) +
-                     w_outer*outer_flux_loss(nn, out_pts, q) +
-                     w_ic*ic_loss(nn, ic_pts, T0)
-
-    ps, st = Flux.setup(Optimisers.Adam(LR), nn)
-
-    for it in 1:EPOCHS
-        l, back = Flux.withgradient(ps) do
-            total_loss(nn)
-        end
-        Flux.update!(st, ps, back)
-
-        if it % 200 == 0
-            @info "iter=$it loss=$(round(l, sigdigits=5))"
-        end
-    end
-
-    return nn
+    t_out, T_out, f_out = sample_time_series_at_radius(R_out - 0.005; n=10_000, label="Rout_m5mm")
+    t_in,  T_in,  f_in  = sample_time_series_at_radius(R_in + 0.005; n=10_000, label="Rin_p5mm")
+    println("Saved: ", f_out)
+    println("Saved: ", f_in)
 end
-
-# 실행
-nn = run_full_PINN()
